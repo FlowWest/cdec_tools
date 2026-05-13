@@ -5,6 +5,7 @@ description = "Small reusable utilities for querying CDEC SHEF data."
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
+    "pandas>=3.0.3",
     "requests>=2.32.0",
 ]
 
@@ -27,3 +28,6 @@ select = ["E", "F", "I", "UP", "B", "SIM"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/cdec_tools"]
