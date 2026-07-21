@@ -2,48 +2,15 @@ import requests
 import pandas as pd
 from datetime import datetime, date, timedelta
 from typing import Union
-from io import StringIO
 
-# SHEF code → CDEC sensor code lookup (mirrors CDECRetrieve's shef_code_lookup)
 SHEF_CODE_LOOKUP = {
-    "/HGH": "1",  # stage
-    "/HGE": "1",  # stage
-    "/QRH": "20",  # flow
-    "/QRE": "20",  # flow
-    "/TWH": "25",  # water temp
-    "/TWE": "25",  # water temp
-    "/TWD": "25",
-    "/WTH": "27",
-    "/WTE": "27",
-    "/WPH": "62",
-    "/WPE": "62",
-    "/WPD": "62",
-    "/WOH": "-99",
-    "/QPH": "70",
-    "/QPE": "70",
-    "/QPD": "70",
-    "/WFH": "114",
-    "/WFD": "114",
-    "/WFE": "114",
-    "/TUH": "146",
-    "/TUE": "146",
+    "/VBI": "14",
     "/WSE": "100",
     "/WSD": "100",
     "/WSH": "100",
-    "/HLD": "6",
-    "/HLH": "6",
-    "/LSD": "15",
-    "/LSH": "15",
-    "/QTD": "23",
-    "/QTH": "23",
-    "/QID": "76",
-    "/QIH": "76",
-    "/LRD": "94",
-    "/LRH": "94",
-    "/TAD": "30",
-    "/TAH": "04",
-    "/QMD": "8",
-    "/PPM": "45",
+    "/W2H": "102",
+    "/W2D": "102",
+    "/W2E": "102",
 }
 
 SENSOR_NUM_LOOKUP = {
@@ -60,30 +27,25 @@ def fetch_cdec(
     dur_code: str = "H",
     start_date: Union[str, date, datetime] = None,
     end_date: Union[str, date, datetime] = None,
-    tzone: str = "America/Los_Angeles",
 ) -> pd.DataFrame:
     """
     Query CDEC for station sensor data via the SHEF download endpoint.
     Args:
-        station:    Three-letter CDEC station ID (e.g. "KWK", "SHA", "FTO")
-        sensor_num: Sensor number (e.g. 20=flow, 1=stage, 25=water temp)
+        station:    Three-letter CDEC station ID (e.g. "KWK", "MAL", "FTO")
+        sensor_num: Sensor number (e.g. 100=EC, 102=EC bottom, 25=water temp)
         dur_code:   "E"/"event", "H"/"hourly", "D"/"daily", "M"/"monthly"
         start_date: Start of query window (defaults based on dur_code if None)
         end_date:   End of query window (defaults to tomorrow if None)
-        tzone:      Timezone for datetime parsing (default: America/Los_Angeles)
-
     Returns:
         DataFrame with columns:
             agency_cd, location_id, datetime, parameter_cd, parameter_value
     """
-    # --- normalize dur_code ---
     dur_aliases = {"hourly": "H", "daily": "D", "monthly": "M", "event": "E"}
     dur_code = dur_aliases.get(dur_code.lower(), dur_code.upper())
 
     if dur_code not in ("E", "H", "D", "M"):
         raise ValueError("dur_code must be one of: 'E', 'H', 'D', 'M' (or spelled out)")
 
-    # --- default date windows (matches CDECRetrieve behavior) ---
     today = date.today()
     if start_date is None:
         start_date = {
@@ -93,9 +55,8 @@ def fetch_cdec(
             "D": today - timedelta(days=30),
         }[dur_code]
     if end_date is None:
-        end_date = today + timedelta(days=1)
+        end_date = today
 
-    # --- normalize dates to strings ---
     def _to_str(d):
         if isinstance(d, (datetime, date)):
             return d.strftime("%Y-%m-%d")
@@ -103,74 +64,93 @@ def fetch_cdec(
 
     start_str = _to_str(start_date)
     end_str = _to_str(end_date)
+    # Request two extra days so CDEC returns the full end_date
+    end_url_str = _to_str(pd.Timestamp(end_str) + pd.Timedelta(days=2))
 
-    # --- build SHEF query URL ---
     url = (
         "http://cdec.water.ca.gov/cgi-progs/querySHEF"
         f"?station_id={station.upper()}"
         f"&sensor_num={sensor_num}"
         f"&dur_code={dur_code}"
         f"&start_date={start_str}"
-        f"&end_date={end_str}"
+        f"&end_date={end_url_str}"
         "&data_wish=Download+SHEF+Data+Now"
     )
 
     response = requests.get(url, timeout=30)
     response.raise_for_status()
 
-    if not response.text.strip():
-        raise RuntimeError(
-            f"CDEC returned an empty response for {station}. "
-            "Check https://cdec.water.ca.gov for service status."
+    text = response.text.strip()
+
+    # CDEC returns its HTML homepage when no data exists for the requested station/sensor
+    if not text or text.startswith("<"):
+        return pd.DataFrame(
+            columns=[
+                "agency_cd",
+                "location_id",
+                "datetime",
+                "parameter_cd",
+                "value",
+            ]
         )
 
-    # return response.text
-    return _parse_shef(response.text, tzone=tzone)
+    df = _parse_shef(text)
+
+    start_ts = pd.Timestamp(start_str)
+    end_ts = pd.Timestamp(end_str) + pd.Timedelta(days=1)
+    mask = (
+        df["datetime"].notna()
+        & (df["datetime"] >= start_ts)
+        & (df["datetime"] < end_ts)
+    )
+    return df[mask].dropna().reset_index(drop=True)
 
 
-def _parse_shef(raw_text: str, tzone: str = "America/Los_Angeles") -> pd.DataFrame:
+def _parse_shef(raw_text: str) -> pd.DataFrame:
     """
     Parse CDEC SHEF-format response text into a tidy DataFrame.
 
-    SHEF data starts after 8 header lines. Relevant columns (1-indexed):
-        col 2: location_id
-        col 3: date (YYYYMMDD)
-        col 5: time (HHmm)
-        col 6: SHEF code
-        col 7: value
+    SHEF data starts after 8 header lines. Columns (0-indexed after split):
+        0: ".A"
+        1: location_id
+        2: date (YYYYMMDD)
+        3: timezone flag
+        4: time (DHHHmm)
+        5: SHEF code
+        6: value
     """
     lines = raw_text.strip().splitlines()
     data_lines = [l for l in lines[8:] if l.strip()]
     if not data_lines:
-        return None
-    records = []
-    shef_code = None
+        return pd.DataFrame(
+            columns=[
+                "agency_cd",
+                "location_id",
+                "datetime",
+                "parameter_cd",
+                "value",
+            ]
+        )
 
+    records = []
     for line in data_lines:
         parts = line.split()
         if len(parts) < 7:
             continue
         location_id = parts[1]
         date_str = parts[2]
-        time_str = (
-            parts[4].replace("DH", "").zfill(4)
-        )  # ensure "800" → "0800. zeropads"
-        # print(parts[5])
+        time_str = parts[4].replace("DH", "").zfill(4)
         shef_code = parts[5]
         sens_num = SHEF_CODE_LOOKUP.get(shef_code, shef_code)
         param_cd = SENSOR_NUM_LOOKUP.get(sens_num, sens_num)
+
         try:
-            dt = pd.Timestamp(f"{date_str} {time_str[:2]}:{time_str[2:]}").tz_localize(
-                tzone, ambiguous="NaT", nonexistent="NaT"
-            )
-            # print(dt)
+            dt = pd.Timestamp(f"{date_str} {time_str[:2]}:{time_str[2:]}")
         except Exception:
             dt = pd.NaT
 
-        try:
+        try:  # add -9999 as nat?
             value = float(parts[6])
-            if value == -9999.0:
-                value = float("nan")
         except ValueError:
             value = float("nan")
 
@@ -180,7 +160,7 @@ def _parse_shef(raw_text: str, tzone: str = "America/Los_Angeles") -> pd.DataFra
                 "location_id": location_id,
                 "datetime": dt,
                 "parameter_cd": param_cd,
-                "parameter_value": value,
+                "value": value,
             }
         )
 
@@ -191,7 +171,7 @@ def _parse_shef(raw_text: str, tzone: str = "America/Los_Angeles") -> pd.DataFra
             "location_id",
             "datetime",
             "parameter_cd",
-            "parameter_value",
+            "value",
         ],
     )
 
@@ -202,28 +182,14 @@ def fetch_cdec_multi(
     dur_code: str,
     start_date=None,
     end_date=None,
-    tzone: str = "America/Los_Angeles",
 ) -> pd.DataFrame:
     """Fetch the same sensor/duration for multiple stations and concatenate."""
     frames = []
     for sid in stations:
         try:
-            df = fetch_cdec(sid, sensor_num, dur_code, start_date, end_date, tzone)
-            if df is not None:
+            df = fetch_cdec(sid, sensor_num, dur_code, start_date, end_date)
+            if df is not None and not df.empty:
                 frames.append(df)
         except Exception as e:
             print(f"Warning: failed to fetch {sid} — {e}")
     return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
-
-
-# df = fetch_cdec(
-#     "PCT", sensor_num=100, dur_code="H", start_date="2024-10-01", end_date="2025-01-01"
-# )
-
-# multi_df = fetch_cdec_multi(
-#     stations=["PCT", "CLL"],
-#     sensor_num=100,
-#     dur_code="H",
-#     start_date="2024-10-01",
-#     end_date="2025-01-01",
-# )
