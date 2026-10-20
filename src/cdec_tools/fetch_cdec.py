@@ -58,14 +58,19 @@ def fetch_cdec(
         end_date = today
 
     def _to_str(d):
-        if isinstance(d, (datetime, date)):
+        if isinstance(d, datetime):
+            return d.strftime("%Y-%m-%d %H:%M")
+        if isinstance(d, date):
             return d.strftime("%Y-%m-%d")
         return str(d)
 
     start_str = _to_str(start_date)
     end_str = _to_str(end_date)
-    # Request two extra days so CDEC returns the full end_date
-    end_url_str = _to_str(pd.Timestamp(end_str) + pd.Timedelta(days=2))
+    # Request two extra days so CDEC returns the full end_date (date-only queries only)
+    if len(end_str) == 10:
+        end_url_str = _to_str(pd.Timestamp(end_str) + pd.Timedelta(days=2))
+    else:
+        end_url_str = end_str
 
     url = (
         "http://cdec.water.ca.gov/cgi-progs/querySHEF"
@@ -97,11 +102,11 @@ def fetch_cdec(
     df = _parse_shef(text)
 
     start_ts = pd.Timestamp(start_str)
-    end_ts = pd.Timestamp(end_str) + pd.Timedelta(days=1)
+    end_ts = pd.Timestamp(end_str) + (pd.Timedelta(days=1) if len(end_str) == 10 else pd.Timedelta(0))
     mask = (
         df["datetime"].notna()
         & (df["datetime"] >= start_ts)
-        & (df["datetime"] < end_ts)
+        & (df["datetime"] <= end_ts)
     )
     return df[mask].dropna().reset_index(drop=True)
 
