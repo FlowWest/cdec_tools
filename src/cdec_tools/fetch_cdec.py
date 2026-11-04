@@ -1,5 +1,7 @@
 import requests
 import pandas as pd
+from requests.adapters import HTTPAdapter
+from urllib3.util import Retry
 from datetime import datetime, date, timedelta
 from typing import Union
 
@@ -19,6 +21,31 @@ SENSOR_NUM_LOOKUP = {
     "14": "Battery Voltage",
     "25": "Temperature, Water",
 }
+
+CDEC_URL = "http://cdec.water.ca.gov/cgi-progs/querySHEF"
+# (connect, read) seconds: fail fast on an unreachable host, allow slow SHEF responses.
+REQUEST_TIMEOUT = (5, 30)
+USER_AGENT = "FlowWest-CWQ-SondeTracker/1.0 (contact: data@flowwest.com; client: CA DWR)"
+
+
+def _build_session(backoff_factor: float = 1) -> requests.Session:
+    """Session that retries transient CDEC failures (connection errors, timeouts,
+    429/5xx) up to 3 times. With urllib3>=2 the first retry is immediate, then
+    backoff_factor * 2^(n-1): 0s, 2s, 4s at the default."""
+    retry = Retry(
+        total=3,
+        backoff_factor=backoff_factor,
+        status_forcelist=[429, 500, 502, 503, 504],
+        allowed_methods=["GET"],
+        respect_retry_after_header=True,
+    )
+    session = requests.Session()
+    session.headers["User-Agent"] = USER_AGENT
+    session.mount("http://", HTTPAdapter(max_retries=retry))
+    return session
+
+
+_session = _build_session()
 
 
 def fetch_cdec(
@@ -73,7 +100,7 @@ def fetch_cdec(
         end_url_str = end_str
 
     url = (
-        "http://cdec.water.ca.gov/cgi-progs/querySHEF"
+        f"{CDEC_URL}"
         f"?station_id={station.upper()}"
         f"&sensor_num={sensor_num}"
         f"&dur_code={dur_code}"
@@ -82,7 +109,7 @@ def fetch_cdec(
         "&data_wish=Download+SHEF+Data+Now"
     )
 
-    response = requests.get(url, timeout=30)
+    response = _session.get(url, timeout=REQUEST_TIMEOUT)
     response.raise_for_status()
 
     text = response.text.strip()
@@ -102,7 +129,9 @@ def fetch_cdec(
     df = _parse_shef(text)
 
     start_ts = pd.Timestamp(start_str)
-    end_ts = pd.Timestamp(end_str) + (pd.Timedelta(days=1) if len(end_str) == 10 else pd.Timedelta(0))
+    end_ts = pd.Timestamp(end_str) + (
+        pd.Timedelta(days=1) if len(end_str) == 10 else pd.Timedelta(0)
+    )
     mask = (
         df["datetime"].notna()
         & (df["datetime"] >= start_ts)
@@ -198,3 +227,16 @@ def fetch_cdec_multi(
         except Exception as e:
             print(f"Warning: failed to fetch {sid} — {e}")
     return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+
+
+### CDEC client (CDEC)
+
+# | ID | Requirement | Risk |
+# |---|---|---|
+# | CDEC-1 | `dur_code` shall accept E/H/D/M and the spelled-out aliases (case-insensitive) and raise `ValueError` for anything else. | M |
+# | CDEC-2 | Default windows shall be 2 days for E/H, 30 for D and 90 for M, and the end shall default to today. | L |
+# | CDEC-3 | The request URL shall upper-case the station ID. A date-only end shall be padded by 2 days in the request and trimmed locally. | M |
+# | CDEC-4 | HTTP errors and timeouts (30s) shall raise. | H |
+# | CDEC-5 | An empty body or an HTML page shall return an empty result, not an error. | H |
+# | CDEC-6 | SHEF parsing shall skip the 8 header lines and short lines, strip the `DH` time prefix, map SHEF codes to sensor names, and convert non-numeric values to NaN. | H |
+# | CDEC-7 | Results shall be filtered to the requested window (inclusive) with NaN rows dropped. | M |
